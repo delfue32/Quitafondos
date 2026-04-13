@@ -1,0 +1,265 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Eliminador de fondo (3 modos)</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg: #0f172a;
+      --panel: #1e293b;
+      --accent: #38bdf8;
+      --muted: #94a3b8;
+    }
+
+    body {
+      margin: 0;
+      font-family: Inter, system-ui, -apple-system, Segoe UI, Roboto, sans-serif;
+      background: radial-gradient(circle at top, #1e293b, var(--bg));
+      color: #e2e8f0;
+      min-height: 100vh;
+    }
+
+    .container {
+      width: min(980px, 92vw);
+      margin: 2rem auto;
+      background: color-mix(in oklab, var(--panel) 92%, black);
+      border: 1px solid #334155;
+      border-radius: 16px;
+      padding: 1.2rem;
+      box-shadow: 0 12px 40px rgb(2 6 23 / 38%);
+    }
+
+    h1 { margin: 0 0 .8rem; font-size: 1.5rem; }
+    p { color: var(--muted); margin-top: 0; }
+
+    .controls {
+      display: grid;
+      grid-template-columns: 1fr auto auto;
+      gap: .75rem;
+      margin-bottom: 1rem;
+    }
+
+    input[type="file"], select, button {
+      border-radius: 10px;
+      border: 1px solid #475569;
+      background: #0b1220;
+      color: #e2e8f0;
+      padding: .65rem .8rem;
+      font-size: .95rem;
+    }
+
+    button { cursor: pointer; }
+    button.primary { background: #082f49; border-color: #0ea5e9; }
+    button:disabled { opacity: .6; cursor: not-allowed; }
+
+    .grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 1rem;
+    }
+
+    .panel {
+      background: #0b1220;
+      border: 1px solid #334155;
+      border-radius: 12px;
+      padding: .75rem;
+    }
+
+    .panel h2 { font-size: 1rem; margin: 0 0 .6rem; }
+
+    canvas {
+      width: 100%;
+      height: auto;
+      border-radius: 8px;
+      background-image: linear-gradient(45deg, #1f2937 25%, #111827 25%, #111827 50%, #1f2937 50%, #1f2937 75%, #111827 75%, #111827 100%);
+      background-size: 24px 24px;
+    }
+
+    .status {
+      margin-top: .7rem;
+      color: #cbd5e1;
+      min-height: 1.3rem;
+      font-size: .92rem;
+    }
+
+    @media (max-width: 860px) {
+      .controls { grid-template-columns: 1fr; }
+      .grid { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <main class="container">
+    <h1>Quitar fondo estilo “Canvas”</h1>
+    <p>Sube una foto y elige el modo: <strong>Rápido</strong>, <strong>Medio</strong> o <strong>Forzado</strong> (más preciso, más lento).</p>
+
+    <div class="controls">
+      <input id="fileInput" type="file" accept="image/*" />
+      <select id="mode">
+        <option value="rapido">Rápido (menos preciso)</option>
+        <option value="medio" selected>Medio (equilibrado)</option>
+        <option value="forzado">Forzado (máxima precisión)</option>
+      </select>
+      <div style="display:flex; gap:.5rem;">
+        <button id="processBtn" class="primary" disabled>Procesar</button>
+        <button id="downloadBtn" disabled>Descargar PNG</button>
+      </div>
+    </div>
+
+    <div class="grid">
+      <section class="panel">
+        <h2>Original</h2>
+        <canvas id="original"></canvas>
+      </section>
+      <section class="panel">
+        <h2>Sin fondo</h2>
+        <canvas id="result"></canvas>
+      </section>
+    </div>
+
+    <div class="status" id="status">Cargando modelos de IA…</div>
+  </main>
+
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.19.0/dist/tf.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/body-pix@2.2.1/dist/body-pix.min.js"></script>
+  <script>
+    const fileInput = document.getElementById('fileInput');
+    const modeSelect = document.getElementById('mode');
+    const processBtn = document.getElementById('processBtn');
+    const downloadBtn = document.getElementById('downloadBtn');
+    const statusEl = document.getElementById('status');
+    const original = document.getElementById('original');
+    const result = document.getElementById('result');
+    const octx = original.getContext('2d', { willReadFrequently: true });
+    const rctx = result.getContext('2d', { willReadFrequently: true });
+
+    const image = new Image();
+    image.crossOrigin = 'anonymous';
+    const models = new Map();
+
+    const MODE_SETTINGS = {
+      rapido: {
+        modelKey: 'fast',
+        segment: { internalResolution: 'low', segmentationThreshold: 0.6, maxDetections: 1, scoreThreshold: 0.2, nmsRadius: 20 },
+        post: { alphaThreshold: 118, feather: 0 }
+      },
+      medio: {
+        modelKey: 'fast',
+        segment: { internalResolution: 'medium', segmentationThreshold: 0.65, maxDetections: 1, scoreThreshold: 0.25, nmsRadius: 20 },
+        post: { alphaThreshold: 95, feather: 1 }
+      },
+      forzado: {
+        modelKey: 'precise',
+        segment: { internalResolution: 'full', segmentationThreshold: 0.72, maxDetections: 1, scoreThreshold: 0.35, nmsRadius: 20 },
+        post: { alphaThreshold: 70, feather: 2 }
+      }
+    };
+
+    async function getModel(kind) {
+      if (models.has(kind)) return models.get(kind);
+      statusEl.textContent = kind === 'precise' ? 'Cargando modo Forzado (puede tardar)...' : 'Cargando modo Rápido/Medio...';
+
+      const config = kind === 'precise'
+        ? { architecture: 'ResNet50', outputStride: 16, quantBytes: 2 }
+        : { architecture: 'MobileNetV1', outputStride: 16, multiplier: 0.75, quantBytes: 2 };
+
+      const model = await bodyPix.load(config);
+      models.set(kind, model);
+      return model;
+    }
+
+    function drawImageToCanvases() {
+      const maxSide = 1280;
+      const ratio = Math.min(1, maxSide / Math.max(image.width, image.height));
+      const w = Math.round(image.width * ratio);
+      const h = Math.round(image.height * ratio);
+
+      original.width = result.width = w;
+      original.height = result.height = h;
+      octx.clearRect(0, 0, w, h);
+      rctx.clearRect(0, 0, w, h);
+      octx.drawImage(image, 0, 0, w, h);
+      rctx.drawImage(image, 0, 0, w, h);
+    }
+
+    function applyMask(segmentation, post) {
+      const img = octx.getImageData(0, 0, original.width, original.height);
+      const data = img.data;
+      const mask = segmentation.data;
+
+      for (let i = 0; i < mask.length; i++) {
+        const idx = i * 4;
+        const alpha = mask[i] ? 255 : 0;
+        data[idx + 3] = alpha;
+      }
+
+      if (post.feather > 0) {
+        const alphaCanvas = document.createElement('canvas');
+        alphaCanvas.width = original.width;
+        alphaCanvas.height = original.height;
+        const actx = alphaCanvas.getContext('2d');
+        actx.putImageData(img, 0, 0);
+        actx.filter = `blur(${post.feather}px)`;
+        actx.drawImage(alphaCanvas, 0, 0);
+        const blurred = actx.getImageData(0, 0, original.width, original.height);
+        for (let i = 0; i < blurred.data.length; i += 4) {
+          const a = blurred.data[i + 3];
+          blurred.data[i + 3] = a >= post.alphaThreshold ? a : 0;
+        }
+        rctx.putImageData(blurred, 0, 0);
+      } else {
+        rctx.putImageData(img, 0, 0);
+      }
+    }
+
+    fileInput.addEventListener('change', () => {
+      const file = fileInput.files?.[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        image.onload = () => {
+          drawImageToCanvases();
+          processBtn.disabled = false;
+          downloadBtn.disabled = true;
+          statusEl.textContent = 'Imagen lista. Pulsa “Procesar”.';
+        };
+        image.src = reader.result;
+      };
+      reader.readAsDataURL(file);
+    });
+
+    processBtn.addEventListener('click', async () => {
+      if (!image.src) return;
+      processBtn.disabled = true;
+      downloadBtn.disabled = true;
+      const mode = modeSelect.value;
+      const cfg = MODE_SETTINGS[mode];
+
+      try {
+        const model = await getModel(cfg.modelKey);
+        statusEl.textContent = `Procesando en modo ${mode}...`;
+        const segmentation = await model.segmentPerson(original, cfg.segment);
+        applyMask(segmentation, cfg.post);
+        statusEl.textContent = `Listo: modo ${mode}.`;
+        downloadBtn.disabled = false;
+      } catch (err) {
+        console.error(err);
+        statusEl.textContent = 'Error al procesar la imagen.';
+      } finally {
+        processBtn.disabled = false;
+      }
+    });
+
+    downloadBtn.addEventListener('click', () => {
+      const link = document.createElement('a');
+      link.download = `sin-fondo-${modeSelect.value}.png`;
+      link.href = result.toDataURL('image/png');
+      link.click();
+    });
+
+    statusEl.textContent = 'Listo. Sube una imagen para comenzar.';
+  </script>
+</body>
+</html>
